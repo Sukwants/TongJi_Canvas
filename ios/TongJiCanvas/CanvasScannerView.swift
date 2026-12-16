@@ -1,6 +1,13 @@
 import SwiftUI
+import UIKit
 
 struct CanvasScannerView: View {
+    private struct DiagnosticItem: Identifiable {
+        let id = UUID()
+        let title: String
+        let payload: String
+    }
+
     @StateObject private var scanner = CameraScannerModel()
     @EnvironmentObject private var accountStore: AccountStore
     @EnvironmentObject private var historyStore: SignHistoryStore
@@ -8,6 +15,7 @@ struct CanvasScannerView: View {
     @State private var submittedAccounts: [CanvasAccount] = []
     @State private var isSubmitting = false
     @State private var results: [UUID: CanvasSignResult] = [:]
+    @State private var inspectingDiagnostic: DiagnosticItem?
     @ScaledMetric(relativeTo: .subheadline) private var resultRowHeight = 72.0
 
     private var selectedAccounts: [CanvasAccount] {
@@ -59,6 +67,27 @@ struct CanvasScannerView: View {
         .onDisappear { scanner.stop() }
         .task(id: scanner.scanID) { [scanID = scanner.scanID] in
             await submitSignIn(scanID: scanID)
+        }
+        .sheet(item: $inspectingDiagnostic) { item in
+            NavigationStack {
+                ScrollView {
+                    Text(item.payload)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle(item.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("关闭") { inspectingDiagnostic = nil }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("复制") { UIPasteboard.general.string = item.payload }
+                    }
+                }
+            }
         }
     }
 
@@ -197,7 +226,35 @@ struct CanvasScannerView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let result, (result.diagnosticReport != nil || result.html != nil) {
+                Button("诊断") {
+                    inspectingDiagnostic = DiagnosticItem(
+                        title: "\(account.displayName) · 诊断",
+                        payload: diagnosticPayload(account: account, result: result)
+                    )
+                }
+                .font(.caption.weight(.medium))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
         }
+    }
+
+    private func diagnosticPayload(account: CanvasAccount, result: CanvasSignResult) -> String {
+        var lines = [
+            "账号: \(account.displayName)",
+            "URL: \(scannedTarget?.url.absoluteString ?? "-")",
+            "结果: \(result.status.diagnosticName) · \(result.message)"
+        ]
+        if let report = result.diagnosticReport, !report.isEmpty {
+            lines.append(report)
+        }
+        if let html = result.html, !html.isEmpty {
+            lines.append("--- RAW HTML ---")
+            lines.append(html)
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func rescan() {

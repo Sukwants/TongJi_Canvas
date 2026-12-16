@@ -19,7 +19,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -48,6 +51,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -86,7 +90,7 @@ fun BatchSignScreen(
         targets.forEach { results.remove(it.id) }
         coroutineScope {
             targets.map { account ->
-                launch { results[account.id] = SignInClient.sign(account, url) }
+                launch { results[account.id] = SignInClient.sign(account, url, context) }
             }.joinAll()
         }
         history.add(url, targets.mapNotNull { account ->
@@ -229,7 +233,8 @@ fun BatchSignScreen(
         ) {
             items(accounts, key = { it.id }) { account ->
                 val result = results[account.id]
-                var expanded by remember(result?.html) { mutableStateOf(false) }
+                var expanded by remember(result?.html, result?.diagnosticReport) { mutableStateOf(false) }
+                var showRawHtml by remember(result?.html) { mutableStateOf(false) }
                 val (statusLabel, statusColor, statusIcon) = when {
                     result == null -> Triple("签到中", MaterialTheme.colorScheme.tertiary, Icons.Outlined.Schedule)
                     result.signed -> Triple(
@@ -275,12 +280,20 @@ fun BatchSignScreen(
                         }
                         if (result != null) {
                             val html = result.html
+                            val report = result.diagnosticReport
+                            if (!result.signed || result.message.contains("JS回退")) {
+                                Text(
+                                    result.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (result.signed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                )
+                            }
                             Row(
                                 Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (!html.isNullOrBlank()) {
+                                if (!html.isNullOrBlank() || !report.isNullOrBlank()) {
                                     FilledTonalButton(
                                         onClick = { expanded = !expanded },
                                         modifier = Modifier.height(32.dp),
@@ -297,6 +310,34 @@ fun BatchSignScreen(
                                             style = MaterialTheme.typography.labelSmall
                                         )
                                     }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val payload = buildString {
+                                                appendLine("账号: ${account.displayName}")
+                                                appendLine("URL: $requestUrl")
+                                                appendLine("结果: ${result.status.name} · ${result.message}")
+                                                if (!report.isNullOrBlank()) appendLine(report)
+                                                if (!html.isNullOrBlank()) {
+                                                    appendLine("--- RAW HTML ---")
+                                                    append(html)
+                                                }
+                                            }
+                                            clipboard.setText(AnnotatedString(payload))
+                                        },
+                                        modifier = Modifier.height(32.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.ContentCopy,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            "复制诊断",
+                                            modifier = Modifier.padding(start = 4.dp),
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
                                 }
                                 Text(
                                     "HTTP ${result.httpCode ?: "-"} · ${result.elapsedMs} ms",
@@ -306,32 +347,84 @@ fun BatchSignScreen(
                                     textAlign = TextAlign.End
                                 )
                             }
-                            if (!html.isNullOrBlank()) {
-                                if (expanded) {
-                                    AndroidView(
-                                        factory = { ctx ->
-                                            WebView(ctx).apply {
-                                                settings.javaScriptEnabled = false
-                                                settings.blockNetworkLoads = true
-                                                webViewClient = object : WebViewClient() {
-                                                    override fun shouldOverrideUrlLoading(
-                                                        view: WebView,
-                                                        request: WebResourceRequest
-                                                    ): Boolean = true
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.fillMaxWidth().height(360.dp).clip(RoundedCornerShape(24.dp)),
-                                        onRelease = { it.destroy() },
-                                        update = { webView ->
-                                            if (webView.tag != html) {
-                                                webView.loadDataWithBaseURL(
-                                                    null, html, "text/html", "UTF-8", null
+                            if (expanded) {
+                                if (!report.isNullOrBlank()) {
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant
+                                    ) {
+                                        SelectionContainer {
+                                            Text(
+                                                report,
+                                                modifier = Modifier.padding(12.dp),
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    fontFamily = FontFamily.Monospace
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                                if (!html.isNullOrBlank()) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(
+                                            onClick = { showRawHtml = !showRawHtml },
+                                            modifier = Modifier.height(30.dp),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                                        ) {
+                                            Text(
+                                                if (showRawHtml) "切换网页预览" else "查看原始 HTML",
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        }
+                                    }
+                                    if (showRawHtml) {
+                                        Surface(
+                                            modifier = Modifier.fillMaxWidth().height(260.dp),
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant
+                                        ) {
+                                            SelectionContainer {
+                                                Text(
+                                                    html,
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .verticalScroll(rememberScrollState())
+                                                        .padding(12.dp),
+                                                    style = MaterialTheme.typography.bodySmall.copy(
+                                                        fontFamily = FontFamily.Monospace
+                                                    ),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
-                                                webView.tag = html
                                             }
                                         }
-                                    )
+                                    } else {
+                                        AndroidView(
+                                            factory = { ctx ->
+                                                WebView(ctx).apply {
+                                                    settings.javaScriptEnabled = false
+                                                    settings.blockNetworkLoads = true
+                                                    webViewClient = object : WebViewClient() {
+                                                        override fun shouldOverrideUrlLoading(
+                                                            view: WebView,
+                                                            request: WebResourceRequest
+                                                        ): Boolean = true
+                                                    }
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth().height(360.dp).clip(RoundedCornerShape(24.dp)),
+                                            onRelease = { it.destroy() },
+                                            update = { webView ->
+                                                if (webView.tag != html) {
+                                                    webView.loadDataWithBaseURL(
+                                                        null, html, "text/html", "UTF-8", null
+                                                    )
+                                                    webView.tag = html
+                                                }
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
