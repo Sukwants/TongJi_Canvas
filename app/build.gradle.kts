@@ -31,6 +31,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-diag"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

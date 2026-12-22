@@ -93,10 +93,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import android.widget.Toast
+import com.mln.tongji_canvas.data.CanvasCookieUtils
 import com.mln.tongji_canvas.data.Course
 import com.mln.tongji_canvas.data.CredentialVerifier
 import com.mln.tongji_canvas.data.SessionRepository
 import com.mln.tongji_canvas.data.UserSession
+import com.mln.tongji_canvas.data.VerificationResult
 import com.mln.tongji_canvas.ui.components.EmptyStatePanel
 import com.mln.tongji_canvas.ui.theme.CanvasPalette
 import kotlinx.coroutines.launch
@@ -136,6 +139,7 @@ fun MainScreen(
     var addingUser by remember { mutableStateOf(false) }
     var addAccessToken by remember { mutableStateOf("") }
     var importError by remember { mutableStateOf<String?>(null) }
+    var pendingManualVerification by remember { mutableStateOf<Pair<String, VerificationResult>?>(null) }
     var showAddMenu by remember { mutableStateOf(false) }
 
     // 课程相关状态
@@ -203,6 +207,7 @@ fun MainScreen(
             }
             try {
                 var imported = 0
+                var unverifiedImported = 0
                 var failed = 0
                 var coursesImported = 0
 
@@ -218,17 +223,22 @@ fun MainScreen(
                         val name = obj.optString("displayName", obj.optString("name")).trim()
                         val token = obj.optString("accessToken", obj.optString("token")).trim()
                         if (token.isNotEmpty()) {
-                            val verified = CredentialVerifier.verify(token)
-                            if (verified == null) {
-                                failed++
-                                continue
-                            }
+                            val result = CredentialVerifier.verifyDetailed(token)
                             val tokens = com.mln.tongji_canvas.data.OAuth2Tokens(
                                 accessToken = token,
                                 refreshToken = null,
                                 expiresIn = 3600L
                             )
-                            val session = repository.addOrUpdateSession(verified.displayName, tokens, verified.studentId)
+                            val session = if (result.account != null) {
+                                repository.addOrUpdateSession(result.account.displayName, tokens, result.account.studentId)
+                            } else if (result.hasSessionCookie && !result.redirectedToSso) {
+                                unverifiedImported++
+                                val fallbackName = name.ifBlank { "导入账号_${CanvasCookieUtils.sha256Short(token).take(4)}" }
+                                repository.addOrUpdateSession(fallbackName, tokens, null)
+                            } else {
+                                failed++
+                                continue
+                            }
                             if (name.isNotEmpty()) nameToIdMap[name] = session.id
                             imported++
                         }
@@ -270,17 +280,22 @@ fun MainScreen(
                         val name = obj.optString("displayName", obj.optString("name")).trim()
                         val token = obj.optString("accessToken", obj.optString("token")).trim()
                         if (token.isNotEmpty()) {
-                            val verified = CredentialVerifier.verify(token)
-                            if (verified == null) {
-                                failed++
-                                continue
-                            }
+                            val result = CredentialVerifier.verifyDetailed(token)
                             val tokens = com.mln.tongji_canvas.data.OAuth2Tokens(
                                 accessToken = token,
                                 refreshToken = null,
                                 expiresIn = 3600L
                             )
-                            repository.addOrUpdateSession(verified.displayName, tokens, verified.studentId)
+                            if (result.account != null) {
+                                repository.addOrUpdateSession(result.account.displayName, tokens, result.account.studentId)
+                            } else if (result.hasSessionCookie && !result.redirectedToSso) {
+                                unverifiedImported++
+                                val fallbackName = name.ifBlank { "导入账号_${CanvasCookieUtils.sha256Short(token).take(4)}" }
+                                repository.addOrUpdateSession(fallbackName, tokens, null)
+                            } else {
+                                failed++
+                                continue
+                            }
                             imported++
                         }
                     }
@@ -290,6 +305,7 @@ fun MainScreen(
                     refreshSessions()
                     val msg = buildString {
                         append("成功导入 $imported 个账号")
+                        if (unverifiedImported > 0) append("（其中 $unverifiedImported 个跳过姓名校验）")
                         if (coursesImported > 0) append("、$coursesImported 个课程")
                     }
                     snackbarHostState.showSnackbar(msg)
@@ -549,18 +565,19 @@ fun MainScreen(
         },
         onConfirm = {
             if (addAccessToken.isNotBlank()) {
+                val rawToken = addAccessToken
                 scope.launch {
-                    val verified = CredentialVerifier.verify(addAccessToken)
-                    if (verified == null) {
-                        importError = "账号验证失败，请检查 Cookies 后重试"
+                    val result = CredentialVerifier.verifyDetailed(rawToken)
+                    if (result.account == null) {
+                        pendingManualVerification = rawToken to result
                         return@launch
                     }
                     val tokens = com.mln.tongji_canvas.data.OAuth2Tokens(
-                        accessToken = addAccessToken.ifBlank { null },
+                        accessToken = rawToken.ifBlank { null },
                         refreshToken = null,
                         expiresIn = 3600L
                     )
-                    repository.addOrUpdateSession(verified.displayName, tokens, verified.studentId)
+                    repository.addOrUpdateSession(result.account.displayName, tokens, result.account.studentId)
                     refreshSessions()
                     addingUser = false
                     addAccessToken = ""
@@ -575,6 +592,63 @@ fun MainScreen(
             title = { Text("导入未完成") },
             text = { Text(error) },
             confirmButton = { TextButton(onClick = { importError = null }) { Text("知道了") } }
+        )
+    }
+
+    pendingManualVerification?.let { (rawToken, result) ->
+        AlertDialog(
+            onDismissRequest = { pendingManualVerification = null },
+            title = { Text("手动 Cookie 验证未通过") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (result.hasSessionCookie) {
+                            "已检测到 _canvas_middle_session，但姓名/学号校验未通过。"
+                        } else {
+                            "未检测到 _canvas_middle_session，请检查 Cookie 内容。"
+                        },
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        result.summaryLine(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(
+                        onClick = {
+                            val md = result.toMarkdownReport(contextHeader = "MainScreen.AddUserDialog")
+                            clipboardManager.setText(AnnotatedString(md))
+                            Toast.makeText(context, "已复制验证日志（已脱敏）", Toast.LENGTH_SHORT).show()
+                        }
+                    ) { Text("复制验证日志") }
+                }
+            },
+            confirmButton = {
+                if (result.hasSessionCookie) {
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                val fallbackName = "手动账号_${CanvasCookieUtils.sha256Short(rawToken).take(4)}"
+                                val tokens = com.mln.tongji_canvas.data.OAuth2Tokens(
+                                    accessToken = rawToken,
+                                    refreshToken = null,
+                                    expiresIn = 3600L
+                                )
+                                repository.addOrUpdateSession(fallbackName, tokens, null)
+                                refreshSessions()
+                                pendingManualVerification = null
+                                addingUser = false
+                                addAccessToken = ""
+                            }
+                        }
+                    ) { Text("仍保存此账号") }
+                } else {
+                    TextButton(onClick = { pendingManualVerification = null }) { Text("关闭") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingManualVerification = null }) { Text("关闭") }
+            }
         )
     }
 

@@ -21,17 +21,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.FlashlightOff
 import androidx.compose.material.icons.outlined.FlashlightOn
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -71,6 +75,8 @@ fun EnhancedScannerScreen(
     val permissionState = rememberPermissionState(Manifest.permission.CAMERA)
     val scannerController = rememberQrScannerController(onDetected)
     var isTorchEnabled by remember { mutableStateOf(false) }
+    var showManualInput by remember { mutableStateOf(false) }
+    var manualUrlText by remember { mutableStateOf("") }
 
     val cameraController = remember {
         LifecycleCameraController(context).apply {
@@ -210,7 +216,7 @@ fun EnhancedScannerScreen(
                         style = MaterialTheme.typography.bodyLarge
                     )
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -224,7 +230,7 @@ fun EnhancedScannerScreen(
                                 imageVector = if (isTorchEnabled) Icons.Outlined.FlashlightOff else Icons.Outlined.FlashlightOn,
                                 contentDescription = null
                             )
-                            Text(if (isTorchEnabled) "关闭手电" else "开启手电")
+                            Text(if (isTorchEnabled) "关手电" else "开手电", maxLines = 1)
                         }
                         FilledTonalButton(
                             onClick = {
@@ -233,11 +239,66 @@ fun EnhancedScannerScreen(
                             },
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("重新扫描")
+                            Text("重扫", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { showManualInput = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ContentPaste,
+                                contentDescription = null
+                            )
+                            Text("粘贴/测试", maxLines = 1)
                         }
                     }
                 }
             }
+        }
+
+        if (showManualInput) {
+            AlertDialog(
+                onDismissRequest = { showManualInput = false },
+                title = { Text("粘贴链接或测试探针") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = manualUrlText,
+                            onValueChange = { manualUrlText = it },
+                            label = { Text("Canvas 签到链接") },
+                            placeholder = { Text("https://canvas.tongji.edu.cn/lms/mobile/forscan?...") },
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 2,
+                            maxLines = 4
+                        )
+                        TextButton(
+                            onClick = {
+                                manualUrlText = com.mln.tongji_canvas.data.CredentialVerifier.DEFAULT_PROBE_URL
+                            }
+                        ) {
+                            Text("填入测试探针 URL")
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val trimmed = manualUrlText.trim()
+                            if (trimmed.isNotEmpty()) {
+                                showManualInput = false
+                                onDetected(trimmed)
+                            }
+                        }
+                    ) {
+                        Text("开始诊断")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showManualInput = false }) {
+                        Text("取消")
+                    }
+                }
+            )
         }
     }
 }

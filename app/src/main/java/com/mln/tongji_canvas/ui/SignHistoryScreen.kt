@@ -1,5 +1,6 @@
 package com.mln.tongji_canvas.ui
 
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -28,9 +29,11 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,11 +52,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mln.tongji_canvas.data.AccountSignRecord
+import com.mln.tongji_canvas.data.DebugLogStore
 import com.mln.tongji_canvas.data.SignHistoryStore
 import com.mln.tongji_canvas.data.SignRun
 import com.mln.tongji_canvas.data.SignStatus
@@ -65,6 +70,8 @@ import java.util.Date
 @Composable
 fun SignHistoryScreen(store: SignHistoryStore, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val debugStore = remember { DebugLogStore(context) }
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
     val dateFormat = remember { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT) }
@@ -130,9 +137,40 @@ fun SignHistoryScreen(store: SignHistoryStore, onBack: () -> Unit) {
                             leadingIcon = { Icon(Icons.Outlined.ContentCopy, contentDescription = null) },
                             onClick = {
                                 clipboard.setText(AnnotatedString(run.diagnostics()))
+                                Toast.makeText(context, "已复制摘要诊断", Toast.LENGTH_SHORT).show()
                                 showMenu = false
                             }
                         )
+                        if (!run.debugRunId.isNullOrBlank()) {
+                            DropdownMenuItem(
+                                text = { Text("复制完整调试报告") },
+                                leadingIcon = { Icon(Icons.Outlined.ContentCopy, contentDescription = null) },
+                                onClick = {
+                                    val id = run.debugRunId
+                                    scope.launch {
+                                        val report = debugStore.read(id)
+                                        if (report != null) {
+                                            clipboard.setText(AnnotatedString(report))
+                                            Toast.makeText(context, "已复制调试报告（${report.length / 1024} KB）", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "未找到本地日志文件", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                    showMenu = false
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("分享日志文件") },
+                                leadingIcon = { Icon(Icons.Outlined.Share, contentDescription = null) },
+                                onClick = {
+                                    val ok = DebugLogStore.shareReport(context, run.debugRunId)
+                                    if (!ok) {
+                                        Toast.makeText(context, "未找到本地日志文件", Toast.LENGTH_SHORT).show()
+                                    }
+                                    showMenu = false
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -144,6 +182,27 @@ fun SignHistoryScreen(store: SignHistoryStore, onBack: () -> Unit) {
                 run = run,
                 timeLabel = dateFormat.format(Date(run.timeMs)),
                 onCopy = { clipboard.setText(AnnotatedString(run.summary())) },
+                onCopyDebugReport = run.debugRunId?.let { id ->
+                    {
+                        scope.launch {
+                            val report = debugStore.read(id)
+                            if (report != null) {
+                                clipboard.setText(AnnotatedString(report))
+                                Toast.makeText(context, "已复制调试报告（${maxOf(1, report.toByteArray().size / 1024)} KB，已脱敏）", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "未找到本地日志文件", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                },
+                onShareDebugReport = run.debugRunId?.let { id ->
+                    {
+                        val ok = DebugLogStore.shareReport(context, id)
+                        if (!ok) {
+                            Toast.makeText(context, "未找到本地日志文件", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
                 modifier = Modifier.weight(1f)
             )
         } else if (runs.isEmpty()) {
@@ -181,10 +240,15 @@ fun SignHistoryScreen(store: SignHistoryStore, onBack: () -> Unit) {
     if (showClear) AlertDialog(
         onDismissRequest = { showClear = false },
         title = { Text("清空签到历史？") },
-        text = { Text("此操作会删除本机保存的签到记录。") },
+        text = { Text("此操作会删除本机保存的签到记录和诊断日志。") },
         confirmButton = {
             TextButton(onClick = {
-                scope.launch { store.clear(); runs = emptyList(); showClear = false }
+                scope.launch {
+                    store.clear()
+                    debugStore.clear()
+                    runs = emptyList()
+                    showClear = false
+                }
             }) { Text("清空") }
         },
         dismissButton = { TextButton(onClick = { showClear = false }) { Text("取消") } }
@@ -212,6 +276,15 @@ private fun HistoryRunCard(run: SignRun, timeLabel: String, onClick: () -> Unit)
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(timeLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!run.diagnosisSummary.isNullOrBlank()) {
+                    Text(
+                        run.diagnosisSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 HistoryRunCounts(run)
                 HistoryResultBar(run)
             }
@@ -225,7 +298,14 @@ private fun HistoryRunCard(run: SignRun, timeLabel: String, onClick: () -> Unit)
 }
 
 @Composable
-private fun HistoryResultContent(run: SignRun, timeLabel: String, onCopy: () -> Unit, modifier: Modifier = Modifier) {
+private fun HistoryResultContent(
+    run: SignRun,
+    timeLabel: String,
+    onCopy: () -> Unit,
+    onCopyDebugReport: (() -> Unit)?,
+    onShareDebugReport: (() -> Unit)?,
+    modifier: Modifier = Modifier
+) {
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -262,6 +342,36 @@ private fun HistoryResultContent(run: SignRun, timeLabel: String, onCopy: () -> 
                 }
                 HistoryRunCounts(run)
                 HistoryResultBar(run)
+                if (!run.diagnosisSummary.isNullOrBlank()) {
+                    Text(
+                        run.diagnosisSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (onCopyDebugReport != null && onShareDebugReport != null) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onCopyDebugReport,
+                            modifier = Modifier.weight(1f).height(36.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                        ) {
+                            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Text("复制调试报告", modifier = Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelMedium)
+                        }
+                        OutlinedButton(
+                            onClick = onShareDebugReport,
+                            modifier = Modifier.height(36.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                        ) {
+                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Text("分享日志", modifier = Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
             }
         }
         LazyColumn(
@@ -318,7 +428,7 @@ private fun HistoryAccountCard(account: AccountSignRecord) {
     ) {
         Column(
             Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -342,12 +452,27 @@ private fun HistoryAccountCard(account: AccountSignRecord) {
                 }
             }
             Text(
-                "HTTP ${account.httpCode ?: "-"} · ${account.elapsedMs} ms",
-                modifier = Modifier.fillMaxWidth(),
+                account.message,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.End
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    account.strategyLabel ?: "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    "HTTP ${account.httpCode ?: "-"} · ${account.elapsedMs} ms",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.End
+                )
+            }
         }
     }
 }
