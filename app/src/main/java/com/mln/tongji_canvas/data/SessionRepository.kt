@@ -24,7 +24,8 @@ class SessionRepository(private val context: Context) {
                 accessToken = if (o.has("accessToken")) o.getString("accessToken") else null,
                 refreshToken = if (o.has("refreshToken")) o.getString("refreshToken") else null,
                 tokenExpiresAt = if (o.has("tokenExpiresAt")) o.getLong("tokenExpiresAt") else null,
-                lastVerifiedAt = if (o.has("lastVerifiedAt")) o.getLong("lastVerifiedAt") else null
+                lastVerifiedAt = if (o.has("lastVerifiedAt")) o.getLong("lastVerifiedAt") else null,
+                ssoCookies = if (o.has("ssoCookies")) o.optString("ssoCookies").takeIf { it.isNotBlank() } else null
             )
         }
         list
@@ -43,7 +44,8 @@ class SessionRepository(private val context: Context) {
                 accessToken = tokens.accessToken,
                 refreshToken = tokens.refreshToken,
                 tokenExpiresAt = System.currentTimeMillis() + (tokens.expiresIn * 1000),
-                lastVerifiedAt = null
+                lastVerifiedAt = null,
+                ssoCookies = tokens.ssoCookies
             )
         } else {
             existing.copy(
@@ -51,7 +53,8 @@ class SessionRepository(private val context: Context) {
                 studentId = studentId ?: existing.studentId,
                 accessToken = tokens.accessToken,
                 refreshToken = tokens.refreshToken,
-                tokenExpiresAt = System.currentTimeMillis() + (tokens.expiresIn * 1000)
+                tokenExpiresAt = System.currentTimeMillis() + (tokens.expiresIn * 1000),
+                ssoCookies = tokens.ssoCookies ?: existing.ssoCookies
             )
         }
         if (existing == null) all.add(session) else all[all.indexOf(existing)] = session
@@ -88,6 +91,7 @@ class SessionRepository(private val context: Context) {
             s.refreshToken?.let { o.put("refreshToken", it) }
             s.tokenExpiresAt?.let { o.put("tokenExpiresAt", it) }
             s.lastVerifiedAt?.let { o.put("lastVerifiedAt", it) }
+            s.ssoCookies?.let { o.put("ssoCookies", it) }
             arr.put(o)
         }
         prefs.edit().putString(KEY, arr.toString()).apply()

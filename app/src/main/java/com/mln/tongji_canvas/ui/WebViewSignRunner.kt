@@ -58,6 +58,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
 import com.mln.tongji_canvas.data.CanvasCookieUtils
 import com.mln.tongji_canvas.data.ParsedCanvasCookies
 import com.mln.tongji_canvas.data.SignInClient
@@ -150,7 +152,11 @@ object WebViewSignRunner {
             }
         }
 
-    suspend fun injectCookiesCleanly(webView: WebView, parsed: ParsedCanvasCookies): String =
+    suspend fun injectCookiesCleanly(
+        webView: WebView,
+        parsed: ParsedCanvasCookies,
+        ssoCookies: ParsedCanvasCookies? = null
+    ): String =
         withContext(Dispatchers.Main) {
             val cm = CookieManager.getInstance()
             removeAllCookiesAwait(cm)
@@ -163,9 +169,21 @@ object WebViewSignRunner {
                     "$name=$value; Path=/; Secure"
                 )
             }
+            var ssoLog = ""
+            if (ssoCookies != null && ssoCookies.allCookies.isNotEmpty()) {
+                for ((name, value) in ssoCookies.allCookies) {
+                    setCookieAwait(
+                        cm,
+                        "https://iam.tongji.edu.cn",
+                        "$name=$value; Path=/; Secure"
+                    )
+                }
+                val readBackSso = cm.getCookie("https://iam.tongji.edu.cn")
+                ssoLog = " preLoadSsoCookies=${CanvasCookieUtils.maskCookieHeaderForLog(readBackSso.orEmpty())}"
+            }
             cm.flush()
             val readBack = cm.getCookie("https://${SignInClient.CANVAS_HOST}")
-            "preLoadCookies=${CanvasCookieUtils.maskCookieHeaderForLog(readBack.orEmpty())}"
+            "preLoadCookies=${CanvasCookieUtils.maskCookieHeaderForLog(readBack.orEmpty())}$ssoLog"
         }
 
     private suspend fun evaluateDomSnapshot(webView: WebView): JSONObject? =
@@ -232,6 +250,24 @@ object WebViewSignRunner {
             )
         }
 
+        val isCleanMode = strategy == SignStrategy.WEBVIEW_CLEAN || strategy == SignStrategy.WEBVIEW_CLEAN_WITH_SSO
+        val allowSsoBounce = strategy == SignStrategy.WEBVIEW_CLEAN_WITH_SSO
+        val parsedSso = if (allowSsoBounce) {
+            if (session.ssoCookies.isNullOrBlank()) {
+                return StrategyAttemptTrace(
+                    strategy = strategy,
+                    startedOffsetMs = startedOffsetMs,
+                    elapsedMs = offsetMs(),
+                    status = SignStatus.FAILED,
+                    message = "账号未保存 iam.tongji.edu.cn SSO Cookie",
+                    finalUrl = url
+                )
+            }
+            CanvasCookieUtils.parse(session.ssoCookies)
+        } else {
+            null
+        }
+
         return cookieMutex.withLock {
             val events = Collections.synchronizedList(mutableListOf<WebViewEvent>())
             fun log(kind: String, detail: String) {
@@ -259,7 +295,7 @@ object WebViewSignRunner {
 
                     wv.settings.javaScriptEnabled = true
                     wv.settings.domStorageEnabled = true
-                    wv.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                    wv.settings.cacheMode = if (isCleanMode) WebSettings.LOAD_DEFAULT else WebSettings.LOAD_NO_CACHE
                     wv.settings.useWideViewPort = true
                     wv.settings.loadWithOverviewMode = true
                     wv.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -268,13 +304,23 @@ object WebViewSignRunner {
                     } else {
                         SignInClient.MOBILE_CHROME_UA
                     }
+                    if (isCleanMode) {
+                        if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                            WebSettingsCompat.setRequestedWithHeaderOriginAllowList(wv.settings, emptySet())
+                            log("xRequestedWith", "stripped (allowList=[])")
+                        } else {
+                            log("xRequestedWith", "unsupported on this WebView")
+                        }
+                    }
                     log("UA", wv.settings.userAgentString)
 
                     wv.webViewClient = object : WebViewClient() {
                         override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
                             super.onPageStarted(view, pageUrl, favicon)
                             lastUrl = pageUrl
-                            if (pageUrl?.contains("iam.tongji.edu.cn", ignoreCase = true) == true) {
+                            val isSsoHost = pageUrl?.contains("iam.tongji.edu.cn", ignoreCase = true) == true
+                            val isSsoForm = pageUrl?.contains("/idp/authcenter/ActionAuthChain", ignoreCase = true) == true
+                            if ((!allowSsoBounce && isSsoHost) || (allowSsoBounce && isSsoForm)) {
                                 redirectedToSso = true
                             }
                             log("onPageStarted", pageUrl.orEmpty())
@@ -283,12 +329,22 @@ object WebViewSignRunner {
                         override fun onPageFinished(view: WebView?, pageUrl: String?) {
                             super.onPageFinished(view, pageUrl)
                             lastUrl = pageUrl
-                            if (pageUrl?.contains("iam.tongji.edu.cn", ignoreCase = true) == true) {
+                            val isSsoHost = pageUrl?.contains("iam.tongji.edu.cn", ignoreCase = true) == true
+                            val isSsoForm = pageUrl?.contains("/idp/authcenter/ActionAuthChain", ignoreCase = true) == true
+                            if ((!allowSsoBounce && isSsoHost) || (allowSsoBounce && isSsoForm)) {
                                 redirectedToSso = true
                             }
                             log("onPageFinished", pageUrl.orEmpty())
                             if (!firstPageFinished.isCompleted) {
-                                firstPageFinished.complete(Unit)
+                                if (!allowSsoBounce) {
+                                    firstPageFinished.complete(Unit)
+                                } else {
+                                    val isCanvasTarget = pageUrl?.startsWith("https://${SignInClient.CANVAS_HOST}/", ignoreCase = true) == true &&
+                                        !pageUrl.contains("/lms-auth-tongji/", ignoreCase = true)
+                                    if (isCanvasTarget || isSsoForm) {
+                                        firstPageFinished.complete(Unit)
+                                    }
+                                }
                             }
                         }
 
@@ -298,10 +354,33 @@ object WebViewSignRunner {
                         ): Boolean {
                             val reqUrl = request?.url?.toString().orEmpty()
                             lastUrl = reqUrl
-                            if (reqUrl.contains("iam.tongji.edu.cn", ignoreCase = true)) {
-                                redirectedToSso = true
-                            }
                             log("shouldOverrideUrlLoading", "main=${request?.isForMainFrame} url=$reqUrl")
+                            if (reqUrl.contains("iam.tongji.edu.cn", ignoreCase = true)) {
+                                val postCanvas = try {
+                                    CookieManager.getInstance().getCookie("https://${SignInClient.CANVAS_HOST}").orEmpty()
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                                log("postRedirectCanvasCookie", CanvasCookieUtils.maskCookieHeaderForLog(postCanvas))
+                                if (!allowSsoBounce) {
+                                    redirectedToSso = true
+                                    lastMainFrameHttpCode = 302
+                                    if (!firstPageFinished.isCompleted) {
+                                        firstPageFinished.complete(Unit)
+                                    }
+                                    return true
+                                }
+                                if (reqUrl.contains("/idp/authcenter/ActionAuthChain", ignoreCase = true)) {
+                                    redirectedToSso = true
+                                    lastMainFrameHttpCode = 302
+                                    if (!firstPageFinished.isCompleted) {
+                                        firstPageFinished.complete(Unit)
+                                    }
+                                    return true
+                                }
+                                log("ssoBounce", "following $reqUrl")
+                                return false
+                            }
                             return !(reqUrl.startsWith("http://") || reqUrl.startsWith("https://"))
                         }
 
@@ -393,7 +472,7 @@ object WebViewSignRunner {
                         }
                     }
 
-                    val preLoadInfo = injectCookiesCleanly(wv, parsed)
+                    val preLoadInfo = injectCookiesCleanly(wv, parsed, ssoCookies = parsedSso)
                     log("cookieInject", preLoadInfo)
                     wv.loadUrl(url)
                 }
@@ -406,14 +485,31 @@ object WebViewSignRunner {
                     log("timeout", "onPageFinished timed out after 12000ms")
                 }
 
-                // Poll DOM every 300ms up to 3.0s so SPA / XHR pages finish rendering.
+                if (redirectedToSso) {
+                    return@withLock StrategyAttemptTrace(
+                        strategy = strategy,
+                        startedOffsetMs = startedOffsetMs,
+                        elapsedMs = offsetMs(),
+                        status = SignStatus.CREDENTIAL_EXPIRED,
+                        message = if (allowSsoBounce) {
+                            "SSO 静默回跳失败，需重新登录"
+                        } else {
+                            "WebView 跳转至 SSO 登录页(已快速中止)"
+                        },
+                        httpCode = 302,
+                        finalUrl = lastUrl,
+                        webViewEvents = events.toList()
+                    )
+                }
+
+                // Poll DOM every 250ms up to 2.5s so SPA / XHR pages finish rendering.
                 var lastSnapshot: JSONObject? = null
                 var finalStatus = SignStatus.FAILED
                 var finalMessage = if (loaded) "未识别的签到结果" else "WebView 加载超时"
                 var finalCourse: String? = null
-                var expiredSettled = false
+                var settledOnce = false
 
-                val pollDeadline = System.nanoTime() + 3_000_000_000L
+                val pollDeadline = System.nanoTime() + 2_500_000_000L
                 val activeWv = webView
                 while (activeWv != null) {
                     val snap = evaluateDomSnapshot(activeWv)
@@ -421,7 +517,9 @@ object WebViewSignRunner {
                         lastSnapshot = snap
                         val href = snap.optString("href")
                         if (href.isNotEmpty()) lastUrl = href
-                        if (href.contains("iam.tongji.edu.cn", ignoreCase = true)) {
+                        val isSsoHost = href.contains("iam.tongji.edu.cn", ignoreCase = true)
+                        val isSsoForm = href.contains("/idp/authcenter/ActionAuthChain", ignoreCase = true)
+                        if ((!allowSsoBounce && isSsoHost) || (allowSsoBounce && isSsoForm)) {
                             redirectedToSso = true
                         }
                         val text = snap.optString("text")
@@ -432,7 +530,11 @@ object WebViewSignRunner {
 
                         if (redirectedToSso) {
                             finalStatus = SignStatus.CREDENTIAL_EXPIRED
-                            finalMessage = "WebView 跳转至 SSO 登录页"
+                            finalMessage = if (allowSsoBounce) {
+                                "SSO 静默回跳失败，需重新登录"
+                            } else {
+                                "WebView 跳转至 SSO 登录页(已快速中止)"
+                            }
                             break
                         }
                         if (classified.status == SignStatus.SUCCESS ||
@@ -442,15 +544,30 @@ object WebViewSignRunner {
                         ) {
                             break
                         }
-                        if (classified.status == SignStatus.QR_EXPIRED) {
-                            if (expiredSettled) break
-                            expiredSettled = true
-                            delay(600L)
+                        val isSsrUnknownError = classified.status == SignStatus.FAILED &&
+                            snap.optString("readyState") == "complete" &&
+                            snap.optInt("scriptCount") <= 1 &&
+                            text.contains("未知错误")
+                        if (classified.status == SignStatus.QR_EXPIRED || isSsrUnknownError) {
+                            if (settledOnce) break
+                            settledOnce = true
+                            delay(250L)
                             continue
                         }
                     }
                     if (System.nanoTime() >= pollDeadline) break
-                    delay(300L)
+                    delay(250L)
+                }
+
+                if (allowSsoBounce) {
+                    val postBounceCanvas = withContext(Dispatchers.Main) {
+                        try {
+                            CookieManager.getInstance().getCookie("https://${SignInClient.CANVAS_HOST}").orEmpty()
+                        } catch (_: Exception) {
+                            ""
+                        }
+                    }
+                    log("postBounceCanvasCookie", CanvasCookieUtils.maskCookieHeaderForLog(postBounceCanvas))
                 }
 
                 val html = lastSnapshot?.optString("html")?.takeIf { it.isNotBlank() }
@@ -472,7 +589,11 @@ object WebViewSignRunner {
 
                 if (finalStatus == SignStatus.FAILED && redirectedToSso) {
                     finalStatus = SignStatus.CREDENTIAL_EXPIRED
-                    finalMessage = "WebView 跳转至 SSO 登录页"
+                    finalMessage = if (allowSsoBounce) {
+                        "SSO 静默回跳失败，需重新登录"
+                    } else {
+                        "WebView 跳转至 SSO 登录页(已快速中止)"
+                    }
                 }
 
                 val analysis = html?.let { SignInClient.analyzeHtmlResponse(it, lastMainFrameHttpCode) }
@@ -685,9 +806,13 @@ fun InteractiveAccountWebViewDialog(
                                 )
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
-                                settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                                settings.cacheMode = WebSettings.LOAD_DEFAULT
                                 settings.useWideViewPort = true
                                 settings.loadWithOverviewMode = true
+                                if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                                    WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+                                    record("xRequestedWith", "stripped (allowList=[])")
+                                }
                                 webViewClient = object : WebViewClient() {
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         isLoading = true

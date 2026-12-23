@@ -4,6 +4,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.util.zip.Deflater
+import java.util.zip.DeflaterOutputStream
+import java.util.zip.GZIPOutputStream
 
 class SignDiagnosticsTest {
 
@@ -242,5 +246,175 @@ class SignDiagnosticsTest {
             winningStrategy = SignStrategy.LEGACY_OKHTTP_RETRY
         )
         assertTrue(report.inferConclusion().contains("后端双节点差异命中"))
+    }
+
+    @Test
+    fun classifyVisibleTextDistinguishesDecoyDotAndRealExpired() {
+        val decoy = SignInClient.classifyVisibleText("点名签到 签到失败：二维码过期, 重新扫码. 签到课程：高等数学", 200)
+        assertEquals(SignStatus.QR_EXPIRED, decoy.status)
+        assertTrue(decoy.message.contains("含句点"))
+        assertEquals("高等数学", decoy.courseName)
+
+        val real = SignInClient.classifyVisibleText("点名签到 签到失败：二维码过期, 重新扫码 签到课程：高等数学", 200)
+        assertEquals(SignStatus.QR_EXPIRED, real.status)
+        assertEquals("二维码已过期，请重新扫码", real.message)
+        assertEquals("高等数学", real.courseName)
+    }
+
+    @Test
+    fun analyzeHtmlResponseStripsHtmlCommentsBeforeSnippet() {
+        val html = "<html><head><title>点名签到</title><!-- <style> stripped (607 chars) --></head><body><div>签到失败：二维码过期, 重新扫码</div></body></html>"
+        val analysis = SignInClient.analyzeHtmlResponse(html, 200)
+        assertFalse(analysis.visibleTextSnippet.contains("stripped"))
+        assertFalse(analysis.visibleTextSnippet.contains("-->"))
+        assertTrue(analysis.visibleTextSnippet.contains("二维码过期"))
+        assertEquals(SignStatus.QR_EXPIRED, analysis.cleanStatus)
+    }
+
+    @Test
+    fun decodeCompressedBytesHandlesGzipDeflateAndPlainUtf8() {
+        val sample = "<html><body>点名签到 签到成功</body></html>"
+        val utf8 = sample.toByteArray(Charsets.UTF_8)
+        assertEquals(sample, SignInClient.decodeCompressedBytes(utf8, null))
+
+        val gzipOut = ByteArrayOutputStream()
+        GZIPOutputStream(gzipOut).use { it.write(utf8) }
+        assertEquals(sample, SignInClient.decodeCompressedBytes(gzipOut.toByteArray(), "gzip"))
+
+        val zlibOut = ByteArrayOutputStream()
+        DeflaterOutputStream(zlibOut).use { it.write(utf8) }
+        assertEquals(sample, SignInClient.decodeCompressedBytes(zlibOut.toByteArray(), "deflate"))
+
+        val rawDeflateOut = ByteArrayOutputStream()
+        val rawDeflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+        DeflaterOutputStream(rawDeflateOut, rawDeflater).use { it.write(utf8) }
+        rawDeflater.end()
+        assertEquals(sample, SignInClient.decodeCompressedBytes(rawDeflateOut.toByteArray(), "deflate"))
+    }
+
+    @Test
+    fun inferConclusionCoversB4C0C3AndExpiryBoundary() {
+        fun makeReport(attempts: List<StrategyAttemptTrace>, win: SignStrategy?) = SignRunDebugReport(
+            runId = "v2-test",
+            appVersionName = "3.3.0-diag",
+            appVersionCode = 20261026,
+            applicationId = "com.mln.tongji_canvas.debug",
+            deviceInfo = "TestDevice",
+            webViewVersion = "139.0",
+            timeZone = "Asia/Shanghai",
+            scannedAtMs = 1000L,
+            runStartedAtMs = 1050L,
+            scanSource = "unit_test",
+            urlForensics = ScanTargetBus.describeUrlForensics(CredentialVerifier.DEFAULT_PROBE_URL),
+            accountTraces = listOf(
+                AccountDiagnosticTrace(
+                    accountId = "id1",
+                    displayName = "测试",
+                    cookieSummaryMasked = "<masked>",
+                    ssoCookieSummaryMasked = "<ssoMasked>",
+                    attempts = attempts,
+                    winningStrategy = win,
+                    finalStatus = attempts.last().status,
+                    finalMessage = attempts.last().message
+                )
+            ),
+            winningStrategy = win
+        )
+
+        val decoyA = StrategyAttemptTrace(
+            strategy = SignStrategy.LEGACY_OKHTTP_MINIMAL,
+            startedOffsetMs = 0,
+            elapsedMs = 80,
+            status = SignStatus.QR_EXPIRED,
+            message = "二维码过期(含句点·疑似拦截伪装)",
+            httpCode = 200,
+            rawHtml = "<html><body>签到失败：二维码过期, 重新扫码.</body></html>",
+            htmlSha256 = "sha-decoy"
+        )
+        val realA2 = StrategyAttemptTrace(
+            strategy = SignStrategy.LEGACY_OKHTTP_RETRY,
+            startedOffsetMs = 6000,
+            elapsedMs = 80,
+            status = SignStatus.QR_EXPIRED,
+            message = "二维码已过期，请重新扫码",
+            httpCode = 200,
+            rawHtml = "<html><body>签到失败：二维码过期, 重新扫码</body></html>",
+            htmlSha256 = "sha-real"
+        )
+        assertFalse(makeReport(listOf(decoyA, realA2), null).inferConclusion().contains("后端双节点差异命中"))
+
+        val b4Success = StrategyAttemptTrace(
+            strategy = SignStrategy.CHROME_FULL_HEADERS,
+            startedOffsetMs = 0,
+            elapsedMs = 90,
+            status = SignStatus.SUCCESS,
+            message = "签到成功",
+            httpCode = 200
+        )
+        assertTrue(makeReport(listOf(b4Success), SignStrategy.CHROME_FULL_HEADERS).inferConclusion().contains("B4 命中"))
+
+        val b4Redirect = StrategyAttemptTrace(
+            strategy = SignStrategy.CHROME_FULL_HEADERS,
+            startedOffsetMs = 0,
+            elapsedMs = 90,
+            status = SignStatus.CREDENTIAL_EXPIRED,
+            message = "跳转 SSO 登录页，登录已失效",
+            httpCode = 302,
+            hops = listOf(
+                HttpHopTrace(
+                    hopIndex = 0,
+                    requestUrl = CredentialVerifier.DEFAULT_PROBE_URL,
+                    method = "GET",
+                    requestHeadersMasked = emptyMap(),
+                    protocol = "http/1.1",
+                    statusCode = 302,
+                    statusMessage = "Found",
+                    elapsedMs = 40,
+                    serverDate = null,
+                    clockSkewMs = null,
+                    locationHeader = "https://iam.tongji.edu.cn/idp/oauth2/authorize?client_id=x",
+                    contentType = "text/html",
+                    contentEncoding = null,
+                    serverHeader = "nginx",
+                    xRequestId = null,
+                    xRuntime = null,
+                    cacheControl = null,
+                    setCookiesMasked = emptyList(),
+                    bodyLength = 0,
+                    bodySha256 = null
+                )
+            )
+        )
+        assertTrue(makeReport(listOf(b4Redirect, decoyA), null).inferConclusion().contains("第一关实锤为 HTTP 请求头"))
+
+        val c0Success = StrategyAttemptTrace(
+            strategy = SignStrategy.WEBVIEW_CLEAN,
+            startedOffsetMs = 100,
+            elapsedMs = 300,
+            status = SignStatus.SUCCESS,
+            message = "签到成功",
+            httpCode = 200
+        )
+        assertTrue(makeReport(listOf(decoyA, c0Success), SignStrategy.WEBVIEW_CLEAN).inferConclusion().contains("C0 命中"))
+
+        val c0Expired = StrategyAttemptTrace(
+            strategy = SignStrategy.WEBVIEW_CLEAN,
+            startedOffsetMs = 100,
+            elapsedMs = 150,
+            status = SignStatus.CREDENTIAL_EXPIRED,
+            message = "WebView 跳转至 SSO 登录页(已快速中止)",
+            httpCode = 302
+        )
+        val c3Success = StrategyAttemptTrace(
+            strategy = SignStrategy.WEBVIEW_CLEAN_WITH_SSO,
+            startedOffsetMs = 260,
+            elapsedMs = 450,
+            status = SignStatus.SUCCESS,
+            message = "签到成功",
+            httpCode = 200
+        )
+        val c3Md = makeReport(listOf(c0Expired, c3Success), SignStrategy.WEBVIEW_CLEAN_WITH_SSO).toMarkdownReport(redactPii = true)
+        assertTrue(c3Md.contains("C3 命中"))
+        assertTrue(c3Md.contains("ssoCookieSummary: `<ssoMasked>`"))
     }
 }

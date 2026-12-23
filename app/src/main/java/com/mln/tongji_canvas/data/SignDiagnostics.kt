@@ -17,8 +17,11 @@ enum class SignStrategy(
     CHROME_HEADERS_SESSION_ONLY("B1_CHROME_SESSION", "B1·Chrome头+仅Session", "B1", false),
     CHROME_HEADERS_ALL_COOKIES("B2_CHROME_ALL_COOKIES", "B2·Chrome头+全Cookie", "B2", false),
     WECHAT_HEADERS_ALL_COOKIES("B3_WECHAT_UA", "B3·微信UA+全Cookie", "B3", false),
+    CHROME_FULL_HEADERS("B4_CHROME_FULL", "B4·Chrome全头(CH+br)", "B4", false),
+    WEBVIEW_CLEAN("C0_WEBVIEW_CLEAN", "C0·纯净WebView(无XRW)", "C0", true),
     WEBVIEW_CHROME("C1_WEBVIEW_CHROME", "C1·WebView(Chrome)", "C1", true),
     WEBVIEW_WECHAT("C2_WEBVIEW_WECHAT", "C2·WebView(微信UA)", "C2", true),
+    WEBVIEW_CLEAN_WITH_SSO("C3_WEBVIEW_SSO", "C3·纯净WebView+SSO回跳", "C3", true),
     MANUAL_WEBVIEW("M_LIVE_WEBVIEW", "M·实时WebView", "M", true)
 }
 
@@ -35,6 +38,7 @@ data class HttpHopTrace(
     val clockSkewMs: Long?,
     val locationHeader: String?,
     val contentType: String?,
+    val contentEncoding: String? = null,
     val serverHeader: String?,
     val xRequestId: String?,
     val xRuntime: String?,
@@ -102,6 +106,7 @@ data class AccountDiagnosticTrace(
     val accountId: String,
     val displayName: String,
     val cookieSummaryMasked: String,
+    val ssoCookieSummaryMasked: String? = null,
     val attempts: List<StrategyAttemptTrace>,
     val winningStrategy: SignStrategy?,
     val finalStatus: SignStatus,
@@ -135,10 +140,18 @@ data class SignRunDebugReport(
 
         // Check strategy rescue patterns on accounts that tried multiple strategies
         val multiAttemptAccounts = accountTraces.filter { it.attempts.size > 1 }
+        fun isDecoyExpired(attempt: StrategyAttemptTrace?): Boolean =
+            attempt?.rawHtml?.contains("重新扫码.") == true ||
+                attempt?.htmlAnalysis?.visibleTextSnippet?.contains("重新扫码.") == true ||
+                attempt?.message?.contains("含句点") == true
+        fun isRealExpired(attempt: StrategyAttemptTrace?): Boolean =
+            attempt != null && attempt.status == SignStatus.QR_EXPIRED && !isDecoyExpired(attempt)
+
         if (multiAttemptAccounts.any { trace ->
                 val a1 = trace.attempts.firstOrNull { it.strategy == SignStrategy.LEGACY_OKHTTP_MINIMAL }
                 val a2 = trace.attempts.firstOrNull { it.strategy == SignStrategy.LEGACY_OKHTTP_RETRY }
-                a1 != null && a2 != null && !a1.signed && (
+                val crossedExpiryBoundary = isDecoyExpired(a1) && isRealExpired(a2)
+                a1 != null && a2 != null && !a1.signed && !crossedExpiryBoundary && (
                     a2.signed ||
                         a1.httpCode != a2.httpCode ||
                         a1.hops.firstOrNull()?.contentType != a2.hops.firstOrNull()?.contentType ||
@@ -147,6 +160,42 @@ data class SignRunDebugReport(
             }
         ) {
             findings += "后端双节点差异命中：完全相同的 A1 与 A2 请求返回不同状态/响应体（nginx 轮询后端版本不一致）"
+        }
+
+        if (accountTraces.any { trace ->
+                trace.attempts.any { it.strategy == SignStrategy.CHROME_FULL_HEADERS && it.signed }
+            }
+        ) {
+            findings += "B4 命中：补齐 Chrome Client Hints / Accept / br 请求头后 OkHttp 直接成功"
+        }
+
+        if (multiAttemptAccounts.any { trace ->
+                val b4 = trace.attempts.firstOrNull { it.strategy == SignStrategy.CHROME_FULL_HEADERS }
+                val a = trace.attempts.firstOrNull { it.strategy == SignStrategy.LEGACY_OKHTTP_MINIMAL }
+                val b4GotSso302 = b4?.hops?.any {
+                    it.statusCode in 300..399 && it.locationHeader?.contains("iam.tongji.edu.cn") == true
+                } == true
+                b4GotSso302 && isDecoyExpired(a)
+            }
+        ) {
+            findings += "第一关实锤为 HTTP 请求头：原版 A 触发带句点伪装过期，补齐 B4 请求头后通过第一关并进入 302 → iam"
+        }
+
+        if (multiAttemptAccounts.any { trace ->
+                trace.attempts.any { !it.strategy.isWebView && !it.signed } &&
+                    trace.attempts.any { it.strategy == SignStrategy.WEBVIEW_CLEAN && it.signed }
+            }
+        ) {
+            findings += "C0 命中：剥离 X-Requested-With 且关闭 LOAD_NO_CACHE 的纯净 WebView 直接成功"
+        }
+
+        if (multiAttemptAccounts.any { trace ->
+                trace.attempts.any {
+                    it.strategy == SignStrategy.WEBVIEW_CLEAN && it.status == SignStatus.CREDENTIAL_EXPIRED
+                } && trace.attempts.any { it.strategy == SignStrategy.WEBVIEW_CLEAN_WITH_SSO && it.signed }
+            }
+        ) {
+            findings += "C3 命中：携带 iam.tongji.edu.cn SSO 会话完成静默回跳后成功"
         }
 
         if (multiAttemptAccounts.any { trace ->
@@ -178,7 +227,12 @@ data class SignRunDebugReport(
 
         if (multiAttemptAccounts.any { trace ->
                 trace.attempts.any { !it.strategy.isWebView && !it.signed } &&
-                    trace.attempts.any { it.strategy.isWebView && it.signed }
+                    trace.attempts.any {
+                        it.strategy.isWebView &&
+                            it.strategy != SignStrategy.WEBVIEW_CLEAN &&
+                            it.strategy != SignStrategy.WEBVIEW_CLEAN_WITH_SSO &&
+                            it.signed
+                    }
             }
         ) {
             findings += "H4 命中：纯 HTTP 直发全部失败，但执行 JS 的 WebView 策略成功（可能是前端 XHR/签名/跳转校验）"
@@ -264,6 +318,7 @@ data class SignRunDebugReport(
             appendLine("### ${idx + 1}. $displayLabel — `${trace.finalStatus.name}` (${trace.finalMessage})")
             appendLine("- winningStrategy: `${trace.winningStrategy?.code ?: "none"}`")
             appendLine("- cookieSummary: `${trace.cookieSummaryMasked}`")
+            trace.ssoCookieSummaryMasked?.let { appendLine("- ssoCookieSummary: `$it`") }
             if (trace.attempts.isEmpty()) {
                 appendLine("- attempts: (none)")
             } else {
@@ -305,9 +360,10 @@ data class SignRunDebugReport(
                                     "`${hop.statusCode} ${hop.statusMessage}` (${hop.protocol ?: "-"}, ${hop.elapsedMs}ms, bodyLen=${hop.bodyLength}, sha=`${hop.bodySha256 ?: "-"}`)"
                             )
                             appendLine("    - reqHeaders: `${hop.requestHeadersMasked}`")
+                            val encSuffix = hop.contentEncoding?.takeIf { it.isNotBlank() }?.let { ", contentEncoding=`$it`" }.orEmpty()
                             appendLine(
                                 "    - respMeta: server=`${hop.serverHeader ?: "-"}`, date=`${hop.serverDate ?: "-"}`, " +
-                                    "clockSkewMs=`${hop.clockSkewMs ?: "-"}`, contentType=`${hop.contentType ?: "-"}`, " +
+                                    "clockSkewMs=`${hop.clockSkewMs ?: "-"}`, contentType=`${hop.contentType ?: "-"}`$encSuffix, " +
                                     "cacheControl=`${hop.cacheControl ?: "-"}`, xRequestId=`${hop.xRequestId ?: "-"}`, xRuntime=`${hop.xRuntime ?: "-"}`"
                             )
                             hop.locationHeader?.let { appendLine("    - location: `$it`") }

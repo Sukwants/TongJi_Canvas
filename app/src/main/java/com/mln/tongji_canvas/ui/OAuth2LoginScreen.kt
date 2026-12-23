@@ -80,6 +80,7 @@ import okhttp3.Request
 
 private data class LoginFailureInfo(
     val rawCookies: String,
+    val ssoCookies: String? = null,
     val result: VerificationResult,
     val reportMarkdown: String
 )
@@ -287,10 +288,15 @@ fun OAuth2LoginScreen(
                 val lmsCookies = cookieManager.getCookie("https://canvas.tongji.edu.cn/lms")
                 val canvasCookies = CanvasCookieUtils.mergeCookieHeaders(rootCookies, lmsCookies, forscanCookies)
 
+                val iamRootCookies = cookieManager.getCookie("https://iam.tongji.edu.cn")
+                val iamIdpCookies = cookieManager.getCookie("https://iam.tongji.edu.cn/idp")
+                val iamCookies = CanvasCookieUtils.mergeCookieHeaders(iamRootCookies, iamIdpCookies).takeIf { it.isNotBlank() }
+
                 val pageText = readWebViewText(webView)
                 recordEvent(
                     if (manual) "manualExtract" else "autoExtract",
-                    "url=${currentUrl.value} cookies=${CanvasCookieUtils.maskCookieHeaderForLog(canvasCookies)} textLen=${pageText.length}"
+                    "url=${currentUrl.value} cookies=${CanvasCookieUtils.maskCookieHeaderForLog(canvasCookies)} " +
+                        "ssoCookies=${CanvasCookieUtils.maskCookieHeaderForLog(iamCookies.orEmpty())} textLen=${pageText.length}"
                 )
 
                 val result = CredentialVerifier.verifyDetailed(canvasCookies, pageTextHint = pageText)
@@ -310,7 +316,8 @@ fun OAuth2LoginScreen(
                     val tokens = OAuth2Tokens(
                         accessToken = canvasCookies,
                         refreshToken = null,
-                        expiresIn = 3600L
+                        expiresIn = 3600L,
+                        ssoCookies = iamCookies
                     )
                     repository.addOrUpdateSession(result.account.displayName, tokens, result.account.studentId)
                     onSaved()
@@ -318,6 +325,7 @@ fun OAuth2LoginScreen(
                     isLoginDetected.value = false
                     failureInfo = LoginFailureInfo(
                         rawCookies = canvasCookies,
+                        ssoCookies = iamCookies,
                         result = result,
                         reportMarkdown = reportMarkdown
                     )
@@ -717,7 +725,8 @@ fun OAuth2LoginScreen(
                                     val tokens = OAuth2Tokens(
                                         accessToken = info.rawCookies,
                                         refreshToken = null,
-                                        expiresIn = 3600L
+                                        expiresIn = 3600L,
+                                        ssoCookies = info.ssoCookies
                                     )
                                     repository.addOrUpdateSession(fallbackName, tokens, null)
                                     failureInfo = null

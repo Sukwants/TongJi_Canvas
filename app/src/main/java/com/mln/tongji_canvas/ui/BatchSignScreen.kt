@@ -141,16 +141,19 @@ fun BatchSignScreen(
         return null
     }
 
-    fun buildStrategyOrder(hasExtraCookies: Boolean, allowWebView: Boolean): List<SignStrategy> = buildList {
-        add(SignStrategy.LEGACY_OKHTTP_MINIMAL)
-        add(SignStrategy.LEGACY_OKHTTP_RETRY)
-        add(SignStrategy.CHROME_HEADERS_SESSION_ONLY)
-        if (hasExtraCookies) add(SignStrategy.CHROME_HEADERS_ALL_COOKIES)
-        add(SignStrategy.WECHAT_HEADERS_ALL_COOKIES)
+    fun buildStrategyOrder(
+        hasExtraCookies: Boolean,
+        hasSsoCookies: Boolean,
+        allowWebView: Boolean
+    ): List<SignStrategy> = buildList {
+        add(SignStrategy.CHROME_FULL_HEADERS)
         if (allowWebView) {
-            add(SignStrategy.WEBVIEW_CHROME)
-            add(SignStrategy.WEBVIEW_WECHAT)
+            add(SignStrategy.WEBVIEW_CLEAN)
+            if (hasSsoCookies) add(SignStrategy.WEBVIEW_CLEAN_WITH_SSO)
         }
+        add(SignStrategy.LEGACY_OKHTTP_MINIMAL)
+        if (hasExtraCookies) add(SignStrategy.CHROME_HEADERS_ALL_COOKIES)
+        add(SignStrategy.LEGACY_OKHTTP_RETRY)
     }
 
     fun toSignResult(attempts: List<StrategyAttemptTrace>, win: SignStrategy?): SignResult {
@@ -196,6 +199,9 @@ fun BatchSignScreen(
         }
     }
 
+    fun maskedSsoSummary(account: UserSession): String? =
+        account.ssoCookies?.takeIf { it.isNotBlank() }?.let { CanvasCookieUtils.maskCookieHeaderForLog(it) }
+
     suspend fun runWaterfall(
         account: UserSession,
         url: String,
@@ -207,17 +213,15 @@ fun BatchSignScreen(
         val parsed = CanvasCookieUtils.parse(account.accessToken)
         val attempts = priorAttempts.toMutableList()
         var winning: SignStrategy? = null
-        var webViewChromeWasExpired = false
 
         for (strategy in strategiesToTry) {
-            if (strategy == SignStrategy.WEBVIEW_WECHAT && !webViewChromeWasExpired) {
-                continue
-            }
-            if (strategy.isWebView) {
-                val httpAttempts = attempts.filter { !it.strategy.isWebView }
-                if (httpAttempts.isNotEmpty() && httpAttempts.all { it.status == SignStatus.CREDENTIAL_EXPIRED }) {
-                    notes += "${account.displayName}: 所有 HTTP 策略均判定登录失效，跳过 WebView"
-                    break
+            if (strategy == SignStrategy.WEBVIEW_CLEAN_WITH_SSO) {
+                val gotSsoRedirect = attempts.any {
+                    (it.strategy == SignStrategy.WEBVIEW_CLEAN || it.strategy == SignStrategy.CHROME_FULL_HEADERS) &&
+                        it.status == SignStatus.CREDENTIAL_EXPIRED
+                }
+                if (!gotSsoRedirect || account.ssoCookies.isNullOrBlank()) {
+                    continue
                 }
             }
 
@@ -232,8 +236,12 @@ fun BatchSignScreen(
             if (attempt.status == SignStatus.NOT_ENROLLED) {
                 break
             }
-            if (strategy == SignStrategy.WEBVIEW_CHROME) {
-                webViewChromeWasExpired = (attempt.status == SignStatus.QR_EXPIRED)
+            if (strategy == SignStrategy.CHROME_FULL_HEADERS &&
+                attempt.status == SignStatus.QR_EXPIRED &&
+                attempt.message == "二维码已过期，请重新扫码"
+            ) {
+                notes += "${account.displayName}: B4 已返回真过期（无句点），跳过 WebView 与后续重试"
+                break
             }
         }
 
@@ -242,6 +250,7 @@ fun BatchSignScreen(
             accountId = account.id,
             displayName = account.displayName,
             cookieSummaryMasked = parsed.describeMasked(),
+            ssoCookieSummaryMasked = maskedSsoSummary(account),
             attempts = attempts,
             winningStrategy = winning,
             finalStatus = finalAttempt?.status ?: SignStatus.FAILED,
@@ -289,13 +298,18 @@ fun BatchSignScreen(
 
         var lockedWinningStrategy: SignStrategy? = null
         var probeAllFailed = false
+        var probedNonSignedCount = 0
         val completedIds = mutableSetOf<String>()
 
-        // Phase 1: Probe accounts sequentially until an unsigned account discovers a winning strategy
-        // (or all accounts finish).
+        // Phase 1: Probe up to 2 failing accounts sequentially within the 6-second QR window
+        // (supports fresh-vs-old cookie comparison while preserving TTL for remaining accounts).
         for (account in targets) {
             val parsed = CanvasCookieUtils.parse(account.accessToken)
-            val fullOrder = buildStrategyOrder(parsed.hasExtraCookies, allowWebView = true)
+            val fullOrder = buildStrategyOrder(
+                hasExtraCookies = parsed.hasExtraCookies,
+                hasSsoCookies = !account.ssoCookies.isNullOrBlank(),
+                allowWebView = true
+            )
             val trace = runWaterfall(account, url, fullOrder, runStartedNano, notes)
             completedIds += account.id
 
@@ -303,18 +317,18 @@ fun BatchSignScreen(
                 lockedWinningStrategy = trace.winningStrategy
                 break
             }
-            // If all strategies failed with non-credential error (e.g. QR_EXPIRED/FAILED),
-            // stop probing full waterfalls on remaining accounts to save time and preserve QR TTL.
-            if (trace.winningStrategy == null &&
-                trace.finalStatus != SignStatus.CREDENTIAL_EXPIRED &&
-                trace.finalStatus != SignStatus.NOT_ENROLLED
-            ) {
-                probeAllFailed = true
-                break
+            if (trace.winningStrategy == null && trace.finalStatus != SignStatus.NOT_ENROLLED) {
+                probedNonSignedCount++
+                val gotRealExpired = trace.finalStatus == SignStatus.QR_EXPIRED &&
+                    trace.finalMessage == "二维码已过期，请重新扫码"
+                if (probedNonSignedCount >= 2 || gotRealExpired) {
+                    probeAllFailed = true
+                    break
+                }
             }
         }
 
-        // Phase 2: Process remaining accounts using the discovered strategy or a fast diff check.
+        // Phase 2: Process remaining accounts using the discovered strategy or a fast B4 diff check.
         val remaining = targets.filter { it.id !in completedIds }
         if (remaining.isNotEmpty()) {
             val win = lockedWinningStrategy
@@ -331,6 +345,7 @@ fun BatchSignScreen(
                                     accountId = account.id,
                                     displayName = account.displayName,
                                     cookieSummaryMasked = parsed.describeMasked(),
+                                    ssoCookieSummaryMasked = maskedSsoSummary(account),
                                     attempts = listOf(primary),
                                     winningStrategy = winningForAccount,
                                     finalStatus = primary.status,
@@ -341,7 +356,11 @@ fun BatchSignScreen(
                             } else {
                                 // Unexpected per-account failure under locked HTTP strategy; fallback through later strategies.
                                 notes += "${account.displayName}: 主策略 ${win.shortLabel} 失败(${primary.status.name})，自动回退后续策略"
-                                val order = buildStrategyOrder(parsed.hasExtraCookies, allowWebView = true)
+                                val order = buildStrategyOrder(
+                                    hasExtraCookies = parsed.hasExtraCookies,
+                                    hasSsoCookies = !account.ssoCookies.isNullOrBlank(),
+                                    allowWebView = true
+                                )
                                 val tail = order.dropWhile { it != win }.drop(1)
                                 runWaterfall(account, url, tail, runStartedNano, notes, priorAttempts = listOf(primary))
                             }
@@ -358,6 +377,7 @@ fun BatchSignScreen(
                         accountId = account.id,
                         displayName = account.displayName,
                         cookieSummaryMasked = parsed.describeMasked(),
+                        ssoCookieSummaryMasked = maskedSsoSummary(account),
                         attempts = listOf(attempt),
                         winningStrategy = winningForAccount,
                         finalStatus = attempt.status,
@@ -367,18 +387,19 @@ fun BatchSignScreen(
                     results[account.id] = toSignResult(listOf(attempt), winningForAccount).copy(trace = trace)
                 }
             } else if (probeAllFailed) {
-                activeStatusText = "主账号全策略失败，正在快速对比其余 ${remaining.size} 个账号状态..."
+                activeStatusText = "前序探测账号未成功，正在用 B4 快速对比其余 ${remaining.size} 个账号状态..."
                 coroutineScope {
                     remaining.map { account ->
                         launch {
                             val parsed = CanvasCookieUtils.parse(account.accessToken)
-                            val probeStrategy = SignStrategy.CHROME_HEADERS_SESSION_ONLY
+                            val probeStrategy = SignStrategy.CHROME_FULL_HEADERS
                             val attempt = executeSingleStrategy(account, url, probeStrategy, runStartedNano)
                             val winningForAccount = if (attempt.signed) probeStrategy else null
                             val trace = AccountDiagnosticTrace(
                                 accountId = account.id,
                                 displayName = account.displayName,
                                 cookieSummaryMasked = parsed.describeMasked(),
+                                ssoCookieSummaryMasked = maskedSsoSummary(account),
                                 attempts = listOf(attempt),
                                 winningStrategy = winningForAccount,
                                 finalStatus = attempt.status,

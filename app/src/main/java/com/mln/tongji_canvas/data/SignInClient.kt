@@ -6,11 +6,15 @@ import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
 
 enum class SignStatus { SUCCESS, ALREADY_SIGNED, NOT_ENROLLED, QR_EXPIRED, CREDENTIAL_EXPIRED, NETWORK_ERROR, FAILED }
 
@@ -48,6 +52,8 @@ object SignInClient {
     private val coursePattern = Regex("签到课程\\s*[:：]\\s*([^\\s]+)")
     private val scriptPattern = Regex("""<script\b[^>]*>[\s\S]*?</script>""", RegexOption.IGNORE_CASE)
     private val stylePattern = Regex("""<style\b[^>]*>[\s\S]*?</style>""", RegexOption.IGNORE_CASE)
+    private val commentPattern = Regex("""<!--[\s\S]*?-->""")
+    private val decoyExpiredDotPattern = Regex("""重新扫码\.""")
     private val tagPattern = Regex("<[^>]+>")
     private val whitespacePattern = Regex("\\s+")
     private val titlePattern = Regex("""<title[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
@@ -182,6 +188,26 @@ object SignInClient {
                     reqBuilder.header("Cookie", cookieHeader)
                     reqHeadersMasked["Cookie"] = CanvasCookieUtils.maskCookieHeaderForLog(cookieHeader)
                     reqHeadersMasked["User-Agent"] = "<okhttp-default>"
+                } else if (strategy == SignStrategy.CHROME_FULL_HEADERS) {
+                    val headers = linkedMapOf(
+                        "User-Agent" to MOBILE_CHROME_UA,
+                        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+                        "Accept-Language" to "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+                        "Accept-Encoding" to "gzip, deflate, br",
+                        "Upgrade-Insecure-Requests" to "1",
+                        "Sec-CH-UA" to "\"Chromium\";v=\"139\", \"Not;A=Brand\";v=\"24\", \"Google Chrome\";v=\"139\"",
+                        "Sec-CH-UA-Mobile" to "?1",
+                        "Sec-CH-UA-Platform" to "\"Android\"",
+                        "Sec-Fetch-Dest" to "document",
+                        "Sec-Fetch-Mode" to "navigate",
+                        "Sec-Fetch-Site" to if (hopIndex == 0) "none" else "same-origin",
+                        "Sec-Fetch-User" to "?1",
+                        "Cookie" to cookieHeader
+                    )
+                    headers.forEach { (k, v) ->
+                        reqBuilder.header(k, v)
+                        reqHeadersMasked[k] = if (k == "Cookie") CanvasCookieUtils.maskCookieHeaderForLog(v) else v
+                    }
                 } else {
                     val ua = if (strategy == SignStrategy.WECHAT_HEADERS_ALL_COOKIES) MOBILE_WECHAT_UA else MOBILE_CHROME_UA
                     val headers = linkedMapOf(
@@ -205,7 +231,9 @@ object SignInClient {
                 client.newCall(reqBuilder.build()).execute().use { response ->
                     val hopElapsedMs = ((System.nanoTime() - hopStarted) / 1_000_000L).coerceAtLeast(0L)
                     val code = response.code
-                    val rawBody = response.body?.string().orEmpty()
+                    val contentEncoding = response.header("Content-Encoding")
+                    val rawBytes = response.body?.bytes() ?: ByteArray(0)
+                    val rawBody = decodeCompressedBytes(rawBytes, contentEncoding)
                     val bodySha = if (rawBody.isNotEmpty()) CanvasCookieUtils.sha256Hex(rawBody) else null
                     val serverDate = response.header("Date")
                     val clockSkewMs = parseServerDateMs(serverDate)?.let { it - System.currentTimeMillis() }
@@ -226,6 +254,7 @@ object SignInClient {
                         clockSkewMs = clockSkewMs,
                         locationHeader = location,
                         contentType = response.header("Content-Type"),
+                        contentEncoding = contentEncoding,
                         serverHeader = response.header("Server"),
                         xRequestId = response.header("X-Request-Id"),
                         xRuntime = response.header("X-Runtime"),
@@ -398,8 +427,12 @@ object SignInClient {
         return when {
             listOf("已签过", "已签到过", "已经签到", "重复签到").any(text::contains) ->
                 ClassifiedText(SignStatus.ALREADY_SIGNED, "已签到过", course)
-            text.contains("二维码已过期") || text.contains("二维码已失效") ->
-                ClassifiedText(SignStatus.QR_EXPIRED, "二维码已过期，请重新扫码", course)
+            listOf("二维码已过期", "二维码已失效", "二维码过期", "二维码失效").any(text::contains) ->
+                if (decoyExpiredDotPattern.containsMatchIn(text)) {
+                    ClassifiedText(SignStatus.QR_EXPIRED, "二维码过期(含句点·疑似拦截伪装)", course)
+                } else {
+                    ClassifiedText(SignStatus.QR_EXPIRED, "二维码已过期，请重新扫码", course)
+                }
             text.contains("签到超时") ->
                 ClassifiedText(SignStatus.FAILED, "签到超时", course)
             text.contains("未加入此课程") ->
@@ -417,10 +450,42 @@ object SignInClient {
         }
     }
 
+    internal fun decodeCompressedBytes(bytes: ByteArray, contentEncoding: String?): String {
+        if (bytes.isEmpty()) return ""
+        val enc = contentEncoding?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return when {
+            enc == "gzip" || enc == "x-gzip" -> {
+                try {
+                    GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes().toString(Charsets.UTF_8) }
+                } catch (_: Exception) {
+                    bytes.toString(Charsets.UTF_8)
+                }
+            }
+            enc == "deflate" -> {
+                try {
+                    InflaterInputStream(ByteArrayInputStream(bytes)).use { it.readBytes().toString(Charsets.UTF_8) }
+                } catch (_: Exception) {
+                    val inflater = Inflater(true)
+                    try {
+                        InflaterInputStream(ByteArrayInputStream(bytes), inflater).use {
+                            it.readBytes().toString(Charsets.UTF_8)
+                        }
+                    } catch (_: Exception) {
+                        bytes.toString(Charsets.UTF_8)
+                    } finally {
+                        inflater.end()
+                    }
+                }
+            }
+            else -> bytes.toString(Charsets.UTF_8)
+        }
+    }
+
     private fun stripScriptsAndTags(html: String): String {
         return html
             .replace(scriptPattern, " ")
             .replace(stylePattern, " ")
+            .replace(commentPattern, " ")
             .replace(tagPattern, " ")
             .decodeBasicEntities()
     }

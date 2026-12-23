@@ -7,7 +7,8 @@ data class UserSession(
     val accessToken: String? = null,
     val refreshToken: String? = null,
     val tokenExpiresAt: Long? = null,
-    val lastVerifiedAt: Long? = null
+    val lastVerifiedAt: Long? = null,
+    val ssoCookies: String? = null
 )
 
 data class ScanResult(
@@ -18,7 +19,8 @@ data class OAuth2Tokens(
     val accessToken: String?,
     val refreshToken: String?,
     val expiresIn: Long,
-    val tokenType: String = "Bearer"
+    val tokenType: String = "Bearer",
+    val ssoCookies: String? = null
 )
 
 data class Course(
