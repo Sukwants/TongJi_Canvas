@@ -91,6 +91,7 @@ dependencies {
     
     // OkHttp for network requests
     implementation(libs.okhttp)
+    implementation(libs.cronet.bundled)
     
     // Coil for image loading
     implementation(libs.coil.compose)

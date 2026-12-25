@@ -86,7 +86,7 @@ fun BatchSignScreen(
         targets.forEach { results.remove(it.id) }
         coroutineScope {
             targets.map { account ->
-                launch { results[account.id] = SignInClient.sign(account, url) }
+                launch { results[account.id] = SignInClient.sign(context, account, url) }
             }.joinAll()
         }
         history.add(url, targets.mapNotNull { account ->
@@ -275,6 +275,13 @@ fun BatchSignScreen(
                         }
                         if (result != null) {
                             val html = result.html
+                            if (!result.signed && result.message.isNotBlank()) {
+                                Text(
+                                    result.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
                             Row(
                                 Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
